@@ -5,8 +5,8 @@ inference on **Hygon DCU** (海光 DCU) accelerators end-to-end: SSH into the se
 OOM-safe test matrix, deploy vLLM, run input-length & concurrency sweeps, and generate a
 Chinese test report (DOCX) with terminal-style screenshots and charts.
 
-Built and hardened against real runs on **4× Hygon BW100** serving **Qwen2.5-72B-Instruct**
-under vLLM 0.9.2 (Hygon DTK 25.04.2).
+Built and hardened against real multi-card Hygon DCU vLLM runs under vLLM 0.9.2
+(Hygon DTK 25.04.2).
 
 ---
 
@@ -33,7 +33,7 @@ encodes the fixes:
 | Trap | Fix baked in |
 |------|--------------|
 | `"no ROCm-capable device is detected"` crash | mount `/opt/hyhal`, `--security-opt label=disable`, set `LD_LIBRARY_PATH` |
-| Context beyond model native (e.g. Qwen2.5 = 32K) | `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` (perf metrics stay valid) |
+| Context beyond model native (e.g. a 32K-native model) | `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` (perf metrics stay valid) |
 | Engine OOM at high concurrency × long input | **preflight** computes the safe matrix *before* running |
 | TTFT collapses on repeated runs | per-block `--seed` + `--random-range-ratio 1.0` for clean cold TTFT |
 | `max-num-seqs` / `max-num-batched-tokens` too small | sane defaults that don't cap throughput |
@@ -115,6 +115,43 @@ Then in Claude Code: `/dcu-bench` and provide the server/model parameters when a
 
 Supports **multi-model mode** — loop the studies per model and emit a cross-model
 comparison table.
+
+## ModelZoo vLLM mode
+
+`dcu-bench-modelzoo --backend vllm` is the inventory/profile path for benchmarking ModelZoo
+repositories that already provide a vLLM backend. It starts by generating profiles from the
+`dcu-modelzoo` snapshot, then feeds confirmed text-generation candidates into the normal
+multi-model pipeline.
+
+```bash
+scripts/dcu-bench-modelzoo --backend vllm \
+  --out profiles/modelzoo_vllm_profiles.json \
+  --markdown profiles/modelzoo_vllm_profiles.md
+```
+
+The profile generator separates:
+
+- `ready_for_text_bench` — can use the current random/sharegpt text-generation workload.
+- `needs_multimodal_workload` — vLLM repo exists, but the model is VL/vision/omni-style.
+- `unsupported_by_text_bench` — embedding/rerank/reward/OCR/speech/TTS-style repos.
+
+Before running a model, confirm its generated `model_path`, `weights_gb`, `tp_size`, and any
+`extra_vllm_args`. The script intentionally does not assume a ModelZoo repo path is the local
+weight path.
+
+### Update notes — 2026-06-19
+
+Added the first `dcu-bench-modelzoo --backend vllm` implementation:
+
+- Discovers ModelZoo `_vllm` repositories from the `dcu-modelzoo` snapshot or live GitLab API.
+- Generates JSON/Markdown profiles under `profiles/`.
+- Classifies vLLM repos by benchmark readiness instead of assuming all are text-generation.
+- Current snapshot result: 589 ModelZoo repos, 93 vLLM repos, 74 text-generation candidates,
+  4 multimodal candidates, and 15 non-text workload candidates.
+
+The 74 `ready_for_text_bench` models are listed in
+`profiles/modelzoo_vllm_text_profiles.json`. They still require local weight-path, `weights_gb`,
+`tp_size`, and model-specific vLLM argument confirmation before an actual benchmark run.
 
 ## Notes
 

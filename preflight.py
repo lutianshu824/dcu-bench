@@ -17,8 +17,8 @@ Usage examples:
   # Ground-truth budget from startup log:
   preflight.py --kv-tokens 228864 --output-len 512
 
-  # Pre-launch estimate for Qwen2.5-72B on 4×BW100 (64GB):
-  preflight.py --config /models/Qwen/config.json --weights-gb 136 \
+  # Pre-launch estimate for a large BF16 model on 4×64GB cards:
+  preflight.py --config /models/large-llm/config.json --weights-gb 136 \
                --vram-gb 64 --tp 4 --gpu-util 0.92 --output-len 512
 """
 import argparse, json, math, sys

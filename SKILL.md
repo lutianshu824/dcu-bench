@@ -3,6 +3,11 @@
 **Trigger**: `/dcu-bench`
 **Purpose**: SSH into 海光 DCU server → assess env + idle baseline → preflight OOM-safe matrix → deploy vLLM → input-length & concurrency benchmarks (warmup-discarded, cold-TTFT clean) → render screenshots → generate Type B test report DOCX → restore original container.
 
+**ModelZoo vLLM mode**: use `scripts/modelzoo_vllm_profiles.py` when the user asks to benchmark
+ModelZoo LLMs with `dcu-bench-modelzoo --backend vllm`. This mode inventories ModelZoo `_vllm`
+repositories, classifies the workload, and generates per-model profiles for the normal dcu-bench
+pipeline. It does not assume every vLLM repo is runnable as text generation.
+
 ---
 
 ## Step 0 — Collect Parameters
@@ -15,9 +20,9 @@ Ask user for any missing params before starting:
 | `SSH_USER` | `root` | |
 | `SSH_PASS` | `<SSH_PASS>` | Never write to file; use `SSHPASS` env var |
 | `MODELS` | *list* | One or more models to test. Each entry = `{MODEL_PATH, MODEL_SERVED_NAME, MODEL_DISPLAY, WEIGHTS_GB}`. Single model = list of one. See **Multi-Model Mode**. |
-| `MODEL_PATH` | `/models/Qwen` | In-container path to model weights (per model) |
-| `MODEL_SERVED_NAME` | `qwen70b` | Arbitrary alias for `--served-model-name` (per model) |
-| `MODEL_DISPLAY` | `Qwen2.5-72B-Instruct` | Human name for report (per model) |
+| `MODEL_PATH` | `/models/large-llm` | In-container path to model weights (per model) |
+| `MODEL_SERVED_NAME` | `llm-bench` | Arbitrary alias for `--served-model-name` (per model) |
+| `MODEL_DISPLAY` | `Large-LLM-Instruct` | Human name for report (per model) |
 | `CARD_TYPE` | `BW100` | BW100 / BW1000 / BW1100 / etc |
 | `TP_SIZE` | `4` | Number of DCU cards = tensor-parallel-size |
 | `MAX_MODEL_LEN` | *auto* | **Do not hand-pick.** Phase 1.5 preflight derives it = max(planned input) + output_len (+ small headroom). Only override if the task fixes a specific context window. |
@@ -26,6 +31,7 @@ Ask user for any missing params before starting:
 | `VLLM_IMAGE` | `harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.9.2-ubuntu22.04-dtk25.04.2-1226-das1.7-py3.10-20251226` | Pull from harbor.sourcefind.cn |
 | `CONTAINER_NAME` | `vllm-bench` | Docker container name for this bench run |
 | `CONCURRENCIES` | `1 8 32 64 128` | Standard ladder; reduce max if VRAM constrained |
+| `MODELZOO_PROFILE` | `profiles/modelzoo_vllm_profiles.json` | Optional. Generated profile payload for ModelZoo vLLM mode. |
 
 SSH helper (reuse throughout):
 ```bash
@@ -33,6 +39,49 @@ SSH_CMD="SSHPASS=$SSH_PASS sshpass -e ssh -o StrictHostKeyChecking=no -o Connect
 ```
 
 Output directory: `~/outputs/test-report-<CARD_TYPE>x<TP_SIZE>-<MODEL_SHORT>/`
+
+---
+
+## Phase 0.5 — ModelZoo vLLM Inventory Mode
+
+Use this before Step 0 when the user asks for `dcu-bench-modelzoo --backend vllm` or wants
+to benchmark all ModelZoo vLLM LLMs.
+
+Generate a profile payload from the installed `dcu-modelzoo` snapshot:
+```bash
+scripts/dcu-bench-modelzoo --backend vllm \
+  --out profiles/modelzoo_vllm_profiles.json \
+  --markdown profiles/modelzoo_vllm_profiles.md
+```
+
+Useful filters:
+```bash
+# Only text-generation candidates that can use the current random/sharegpt workload.
+scripts/dcu-bench-modelzoo --backend vllm --task text-generation \
+  --out profiles/modelzoo_vllm_text_profiles.json
+
+# Use a freshly fetched ModelZoo list instead of the local snapshot.
+scripts/dcu-bench-modelzoo --backend vllm --live \
+  --out profiles/modelzoo_vllm_profiles.json
+```
+
+Profile statuses:
+
+| Status | Meaning | Action |
+|---|---|---|
+| `ready_for_text_bench` | vLLM repo appears to be text generation/chat | Run Phases 1.5-9 after confirming `model_path`, `weights_gb`, and `tp_size`. |
+| `needs_multimodal_workload` | vLLM repo is VL/vision/omni-style | Do not run the text random/sharegpt benchmark; add a multimodal workload first. |
+| `unsupported_by_text_bench` | embedding/rerank/reward/OCR/speech/TTS-like repo | Keep in inventory, but exclude from text-generation reports. |
+
+Before launching each selected model, confirm or edit these fields in the profile:
+- `model_path`: in-container path to local weights; the script only guesses `/models/<served-name>`.
+- `weights_gb`: required for pre-launch KV estimate.
+- `tp_size`: required for container launch and report naming.
+- `extra_vllm_args`: model-specific flags, quantization args, or trust-remote-code exceptions.
+
+Then map each profile into `MODELS` and run normal multi-model mode sequentially. For a broad
+ModelZoo report, cap the shared test matrix at the smallest successful KV budget so cross-model
+numbers stay comparable.
 
 ---
 
@@ -371,7 +420,7 @@ Banded by input length (gray shades); output tok/s **bold black** (no red); infe
 | `--enforce-eager` slows decode | No hipgraph, lower decode throughput | Drop flag → hipgraph captures ~85 shapes |
 | SSH Permission denied (intermittent) | Too many concurrent sessions | `-o ConnectTimeout=10`, retry once |
 | **"no ROCm-capable device is detected"** crash | Missing 海光 HAL libs in container | Mount `-v /opt/hyhal:/opt/hyhal:ro` + `--security-opt label=disable` + `LD_LIBRARY_PATH=/opt/dtk/.hyhal/rocm_smi/lib`; copy mounts from a known-good container via `docker inspect` |
-| `max_model_len > max_position_embeddings` ValueError | Requested context exceeds model native (e.g. Qwen2.5 = 32768) | Set `-e VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` (RoPE extrapolates; output quality degrades past native but **perf metrics stay valid** — latency/throughput are shape/FLOP-bound) |
+| `max_model_len > max_position_embeddings` ValueError | Requested context exceeds the model's native context window (e.g. 32768) | Set `-e VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` (RoPE extrapolates; output quality degrades past native but **perf metrics stay valid** — latency/throughput are shape/FLOP-bound) |
 | Inline `bash -c` over SSH mis-parses | Newlines/`&&`/`\` break command | Write launch + bench as remote heredoc script file, then `bash /tmp/x.sh` |
 | TTFT collapses on re-run / mean << median | `random` fixed-seed prompts + prefix-caching → cache hit | Use **P99 TTFT** (cold) for prefill cost; lead throughput analysis with **output tok/s** |
 | Engine exits / requests fail at high conc + long input | KV cache over-subscribed (`conc × (in+out) > KV_cache_tokens`) | Compute ceiling from startup log; treat as capacity finding; `docker start` to recover |
@@ -394,14 +443,14 @@ Cap concurrency at the KV-cache ceiling for the longest input. For short-input t
 海光<CARD_TYPE>x<N>_<MODEL_DISPLAY>_推理性能测试报告.docx
 ```
 
-Example: `海光BW100x4_Qwen2.5-72B_推理性能测试报告.docx`
+Example: `海光BW100x4_Large-LLM_推理性能测试报告.docx`
 
 ---
 
 ## Multi-Model Mode
 
-To benchmark several models into ONE report (e.g. Qwen2.5-72B vs DeepSeek-R1-Distill vs
-Llama3.3-70B on the same cards), loop Phases 1.5–6 per model. Only one model can hold the
+To benchmark several models into ONE report (e.g. Model-A vs Model-B vs Model-C on the
+same cards), loop Phases 1.5–6 per model. Only one model can hold the
 cards at a time → run **sequentially**.
 
 ```
@@ -415,7 +464,7 @@ for each MODEL in MODELS:
 ```
 
 Per-model artifacts: prefix screenshot/table filenames with the served name
-(`qwen70b_Case01-05...`, `r1distill_Case01-05...`) so they don't collide.
+(`modela_Case01-05...`, `modelb_Case01-05...`) so they don't collide.
 
 **Report shape (multi-model):** one Case group per model (Case01/Case02 per model, or a
 `<Model> — 输入扫描` / `<Model> — 并发矩阵` naming), PLUS a **cross-model comparison table**
