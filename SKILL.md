@@ -23,7 +23,7 @@ Ask user for any missing params before starting:
 | `MODEL_PATH` | `/models/large-llm` | In-container path to model weights (per model) |
 | `MODEL_SERVED_NAME` | `llm-bench` | Arbitrary alias for `--served-model-name` (per model) |
 | `MODEL_DISPLAY` | `Large-LLM-Instruct` | Human name for report (per model) |
-| `CARD_TYPE` | `BW100` | BW100 / BW1000 / BW1100 / etc |
+| `CARD_TYPE` | *auto* | **Auto-detected in Phase 1** via `rocm-smi --showproductname` (Card Series). NEVER hardcode — a wrong value silently mislabels the whole report (title/platform/filename). BW150 / BW100 / BW1000 / BW1100 / K100AI / Z100 / etc. Override only if detection is unavailable. |
 | `TP_SIZE` | `4` | Number of DCU cards = tensor-parallel-size |
 | `MAX_MODEL_LEN` | *auto* | **Do not hand-pick.** Phase 1.5 preflight derives it = max(planned input) + output_len (+ small headroom). Only override if the task fixes a specific context window. |
 | `MODEL_NATIVE_CTX` | *auto* | Read from config.json `max_position_embeddings` by preflight. If derived MAX_MODEL_LEN exceeds it, preflight flags it → set `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` |
@@ -91,6 +91,22 @@ numbers stay comparable.
 # GPU cards — IDLE BASELINE (capture before launching bench; save the numbers)
 $SSH_CMD "hy-smi"   # or: docker exec <any-dcu-container> hy-smi
 
+# DCU MODEL — AUTO-DETECT card type (NEVER hardcode CARD_TYPE; a wrong model silently
+# mislabels the entire report). rocm-smi only works INSIDE a DTK container — host returns empty.
+$SSH_CMD "docker exec <any-dcu-container> rocm-smi --showproductname"   # Card Series = the model
+$SSH_CMD "docker exec <any-dcu-container> rocm-smi --showmeminfo vram"  # per-card VRAM (→ GB)
+CARD_TYPE=$(SSHPASS=$SSH_PASS sshpass -e ssh -o StrictHostKeyChecking=no $SSH_USER@$SERVER_IP \
+  "docker exec <any-dcu-container> rocm-smi --showproductname" \
+  | awk -F: '/Card Series/{gsub(/ /,"",$NF); print $NF; exit}')   # e.g. BW150
+
+# CPU + server model (→ report hardware.cpu / hardware.server)
+$SSH_CMD "lscpu | grep -E 'Architecture|^CPU\(s\)|Model name|Socket|Core\(s\) per|Thread\(s\) per|NUMA node'"
+$SSH_CMD "cat /sys/class/dmi/id/product_name"   # server model
+
+# Card-to-card INTERCONNECT (XGMI direct vs PCIe/switch — sets the multi-card scaling ceiling)
+$SSH_CMD "docker exec <any-dcu-container> rocm-smi --showtopotype"   # XGMI or PCIE per HCU pair
+$SSH_CMD "lspci -d 1d94: -vvnn 2>/dev/null | grep -m1 'LnkSta:'"     # PCIe gen/width if PCIe-linked
+
 # Storage layout
 $SSH_CMD "lsblk"
 
@@ -110,10 +126,12 @@ cards actually worked, not one ambiguous snapshot).
 
 Note existing container names — stop them before launching bench (both use GPUs).
 
-Render 3 ENV screenshots:
+Render ENV screenshots:
 - `ENV-01_hy-smi.png` — GPU status. Render TWO panels: idle baseline (here) + peak under load (Phase 5), side by side, with the delta annotated.
 - `ENV-02_lsblk.png` — storage layout
 - `ENV-03_ip.png` — network
+- `ENV-04_lscpu.png` — CPU info (`lscpu`)
+- `ENV-05_dcu-model.png` — **DCU model verification** (`rocm-smi --showproductname` + VRAM). Proves the exact card model the report claims — **mandatory**; this is the screenshot that catches a wrong CARD_TYPE before it ships.
 
 ---
 
@@ -346,7 +364,13 @@ Key data.json fields:
     "test_unit": "海光信息技术支持与优化中心"
   },
   "environment": {
-    "screenshots": [/* 3 ENV PNGs */]
+    "hardware": {
+      "server": "<from /sys/class/dmi/id/product_name>",
+      "cpu": "<from lscpu Model name + sockets×cores×threads>",
+      "gpu": "海光 <CARD_TYPE> ×<TP_SIZE>（单卡 <VRAM>GB 显存，功耗墙 <W>W）",
+      "interconnect": "<XGMI 直连 | PCIe Gen5 ×16 经 switch — from rocm-smi --showtopotype + lspci LnkSta>"
+    },
+    "screenshots": [/* 5 ENV PNGs: hy-smi, lsblk, ip, lscpu, dcu-model */]
   },
   "test_cases": [{
     "steps": [/* 6 steps, each with screenshot */],
@@ -420,6 +444,7 @@ Banded by input length (gray shades); output tok/s **bold black** (no red); infe
 | `--enforce-eager` slows decode | No hipgraph, lower decode throughput | Drop flag → hipgraph captures ~85 shapes |
 | SSH Permission denied (intermittent) | Too many concurrent sessions | `-o ConnectTimeout=10`, retry once |
 | **"no ROCm-capable device is detected"** crash | Missing 海光 HAL libs in container | Mount `-v /opt/hyhal:/opt/hyhal:ro` + `--security-opt label=disable` + `LD_LIBRARY_PATH=/opt/dtk/.hyhal/rocm_smi/lib`; copy mounts from a known-good container via `docker inspect` |
+| **Wrong card model in report** (hardcoded `CARD_TYPE`) | Report says e.g. BW100 but cards are BW150 | **Auto-detect** `CARD_TYPE` from `rocm-smi --showproductname` (Card Series) in Phase 1 — never hardcode. Host-side `rocm-smi` returns empty → must `docker exec` into a DTK container. Always ship the `ENV-05_dcu-model.png` proof screenshot. |
 | `max_model_len > max_position_embeddings` ValueError | Requested context exceeds the model's native context window (e.g. 32768) | Set `-e VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` (RoPE extrapolates; output quality degrades past native but **perf metrics stay valid** — latency/throughput are shape/FLOP-bound) |
 | Inline `bash -c` over SSH mis-parses | Newlines/`&&`/`\` break command | Write launch + bench as remote heredoc script file, then `bash /tmp/x.sh` |
 | TTFT collapses on re-run / mean << median | `random` fixed-seed prompts + prefix-caching → cache hit | Use **P99 TTFT** (cold) for prefill cost; lead throughput analysis with **output tok/s** |
@@ -443,7 +468,7 @@ Cap concurrency at the KV-cache ceiling for the longest input. For short-input t
 海光<CARD_TYPE>x<N>_<MODEL_DISPLAY>_推理性能测试报告.docx
 ```
 
-Example: `海光BW100x4_Large-LLM_推理性能测试报告.docx`
+Example: `海光BW150x4_Large-LLM_推理性能测试报告.docx` (CARD_TYPE auto-detected in Phase 1, e.g. BW150 — never hardcoded)
 
 ---
 
@@ -486,7 +511,7 @@ model's KV budget so every model runs the same ✓ combos.
 ## Pipeline Checklist
 
 0. Collect params (Step 0) — don't hand-pick MAX_MODEL_LEN/native ctx; preflight derives them.
-1. Env discovery + **idle hy-smi baseline** (Phase 1).
+1. Env discovery + **idle hy-smi baseline** + **auto-detect CARD_TYPE** (`rocm-smi --showproductname`) + lscpu + interconnect (Phase 1). NEVER hardcode the card model.
 1.5. **Preflight**: pre-launch estimate → set max-model-len + VLLM_ALLOW_LONG; ground-truth gate after launch → OOM-safe ✓ matrix (Phase 1.5).
 2. Save displaced container spec, launch tuned bench instance (Phase 2).
 3. Functional verify (Phase 3).
